@@ -1,0 +1,110 @@
+const Connection = require('./connection');
+const { Command, Datagram, Identifier, SOCStrategy } = require('./datagram');
+
+const status = Identifier.BATTERY_STATUS;
+const strategy = Identifier.POWER_MNG_SOC_STRATEGY;
+const target = Identifier.POWER_MNG_USE_GRID_POWER_ENABLE;
+const normal = [0, 0, 0, 0];
+
+describe('write dispatch status', () => {
+    let conn, trace, replies;
+
+    beforeEach(() => {
+        jest.useFakeTimers();
+        conn = new Connection('offline.invalid', 12345, 5000);
+        conn.conn = { destroyed: false };
+        trace = [];
+        replies = [];
+        const names = new Map([[status.id, 'status'], [strategy.id, 'strategy'], [target.id, 'target']]);
+        let frame;
+        conn.builder.build = dg => { frame = dg; };
+        conn.send = jest.fn(async () => {
+            const { cmd, id, data } = frame;
+            trace.push(cmd === Command.READ ? 'read ' + names.get(id) : 'write ' + names.get(id) + ':' + data);
+            if (cmd === Command.READ && replies.length) {
+                const reply = replies.shift();
+                if (reply instanceof Error) throw reply;
+                setTimeout(() => conn._handleDatagram(new Datagram(Command.RESPONSE, id, reply)), 0);
+            }
+        });
+    });
+
+    afterEach(() => {
+        jest.clearAllTimers();
+        jest.useRealTimers();
+    });
+
+    async function prime() {
+        replies.push(normal);
+        const first = conn.query(status);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(await first).toBe(0);
+        expect(await conn.query(status)).toBe(0);
+        expect(trace).toEqual(['read status']);
+    }
+
+    test.each([8, 1024, 2048])('cached normal transitions to %i before dispatch', async value => {
+        await prime();
+        let release;
+        const blocker = conn._enqueueRequest(() => new Promise(resolve => { release = resolve; }));
+        const request = conn.write(target, true).catch(error => {
+            trace.push('reject');
+            return error;
+        });
+        await jest.advanceTimersByTimeAsync(2000);
+        expect(trace).toEqual(['read status']);
+        replies.push([0, 0, value >> 8, value & 255], [SOCStrategy.EXTERNAL], [SOCStrategy.INTERNAL]);
+        release();
+        await blocker;
+        await jest.advanceTimersByTimeAsync(799);
+        const beforeVerification = ['read status', 'read status', 'read strategy', 'write strategy:' + SOCStrategy.INTERNAL];
+        expect(trace).toEqual(beforeVerification);
+        await jest.advanceTimersByTimeAsync(10);
+        expect(await request).toMatchObject({ code: 'BATTERY_NOT_NORMAL' });
+        expect(trace).toEqual([...beforeVerification, 'read strategy', 'reject']);
+        expect(await conn.query(status)).toBe(value);
+    });
+
+    test('normal dispatch and verification finish before queued telemetry', async () => {
+        await prime();
+        replies.push(normal, [1], [SOCStrategy.INTERNAL]);
+        const request = conn.write(target, true);
+        const telemetry = conn.query(strategy);
+        await jest.advanceTimersByTimeAsync(810);
+        await Promise.all([request, telemetry]);
+        expect(trace).toEqual(['read status', 'read status', 'write target:1', 'read target', 'read strategy']);
+    });
+
+    test('a second write samples again and skips an already INTERNAL handover', async () => {
+        replies.push(normal, [1], [0, 0, 0, 8], [SOCStrategy.INTERNAL]);
+        const first = conn.write(target, true);
+        const second = expect(conn.write(target, false)).rejects.toMatchObject({ code: 'BATTERY_NOT_NORMAL' });
+        await jest.advanceTimersByTimeAsync(810);
+        await Promise.all([first, second]);
+        expect(trace).toEqual(['read status', 'write target:1', 'read target', 'read status', 'read strategy']);
+    });
+
+    test('a lost socket cannot carry normal authorization into a reconnect', async () => {
+        replies.push(normal);
+        const request = expect(conn.write(target, true)).rejects.toThrow(/Connection changed/);
+        conn.conn.destroyed = true;
+        await jest.advanceTimersByTimeAsync(1);
+        await request;
+        expect(trace).toEqual(['read status']);
+    });
+
+    test.each([
+        ['truncated', [[0, 0, 0]], /Invalid data length/],
+        ['oversized', [[0, 0, 0, 0, 0]], /Invalid data length/],
+        ['transport failure', [new Error('offline')], /offline/],
+        ['timeout', [], /timed out/]
+    ])('%s rejects without falling back to cache and releases queue', async (_, responses, failure) => {
+        await prime();
+        replies.push(...responses);
+        const rejected = expect(conn.write(target, true)).rejects.toThrow(failure);
+        const next = conn._enqueueRequest(() => trace.push('next'));
+        await jest.advanceTimersByTimeAsync(10001);
+        await Promise.all([rejected, next]);
+        expect(trace).toEqual(['read status', 'read status', 'next']);
+    });
+});

@@ -64,7 +64,9 @@ This example demonstrates how to establish a connection, query the power generat
 
 ### Battery status and rejected writes
 
-When the reported battery status is nonzero, `Connection.write` never queues the requested write. This includes calibration charge (8), calibration discharge (1024), balancing (2048) and unknown nonzero values.
+`Connection.write` reads battery status once at the head of the connection queue, ignoring cached telemetry. A failed or malformed status read rejects the request without retrying it. Other queued jobs cannot intervene between this read and dispatch. Telemetry queries still use the cache. This is not a device-side transaction: the battery can change state after sampling, and the protocol cannot distinguish a late response for the same object by request ID.
+
+When the reported battery status is nonzero, `Connection.write` never sends the requested write. This includes calibration charge (8), calibration discharge (1024), balancing (2048) and unknown nonzero values.
 
 Before rejecting with `BATTERY_NOT_NORMAL`, the library reads the SoC strategy. If it is not already `INTERNAL`, the library waits for one protective write to `INTERNAL`. If it is already `INTERNAL`, no write is needed. A failed strategy read or handover still results in the same rejection. The rejection does not confirm that the handover succeeded.
 
