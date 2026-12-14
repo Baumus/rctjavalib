@@ -279,16 +279,21 @@ class Connection {
   }
 
   async write(identifier, value) {
+    // Reserve one FIFO slot from the status read through verification.
+    return this._enqueueRequest(() => this.#guardedWrite(identifier, value));
+  }
+
+  async #guardedWrite(identifier, value) {
 
     // Pre-Check – if battery is not in normal operation mode, force the SoC strategy to INTERNAL (if needed)
     // and only then reject the write operation.
-    const batteryStatus = await this.query(Identifier.BATTERY_STATUS);
+    const batteryStatus = await this._queryNow(Identifier.BATTERY_STATUS, true);
     if (batteryStatus !== 0) {
       try {
         // Query strategy as numeric value (bypass enumMapping string conversion)
-        const currentStrategy = await this.query({ ...Identifier.POWER_MNG_SOC_STRATEGY, enumMapping: null });
+        const currentStrategy = await this._queryNow({ ...Identifier.POWER_MNG_SOC_STRATEGY, enumMapping: null });
         if (currentStrategy !== SOCStrategy.INTERNAL) {
-          await this._enqueueWriteOperation(
+          await this._writeAndVerify(
             Identifier.POWER_MNG_SOC_STRATEGY,
             {
               cmd: Command.WRITE,
@@ -312,6 +317,7 @@ class Connection {
       throw error;
     }
 
+    const checkedSocket = this.conn;
     if (!identifier.writable) {
       throw new Error(`Identifier '${identifier.description}' is not writable.`);
     }
@@ -352,91 +358,104 @@ class Connection {
       data: Array.from(data),
     };
 
-    return this._enqueueWriteOperation(identifier, datagram, data);
+    // send() may reconnect. Never carry normal evidence across a socket change.
+    if (!checkedSocket || checkedSocket !== this.conn || checkedSocket.destroyed) {
+      throw new RecoverableError('Connection changed after battery status read');
+    }
+    return this._writeAndVerify(identifier, datagram, data);
   }
 
-  async _enqueueWriteOperation(identifier, datagram, data) {
-    await this._enqueueRequest(async () => {
-      // 1) Write
-      this.builder.build(datagram);
-      await this.send(this.builder);
-      console.log(`Write command for '${identifier.description}' sent.`);
+  // Already inside the write job: never enqueue a nested request here.
+  async _writeAndVerify(identifier, datagram, data) {
+    // 1) Write
+    this.builder.build(datagram);
+    await this.send(this.builder);
+    console.log(`Write command for '${identifier.description}' sent.`);
 
-      // 2) Optional kurze Pause, dann Read zum Verifizieren
-      await new Promise(resolve => setTimeout(resolve, 800));
-      const readDatagram = { cmd: Command.READ, id: identifier.id, data: null };
-      this.builder.build(readDatagram);
-      await this.send(this.builder);
-      console.log(`Read command for '${identifier.description}' sent.`);
+    // 2) Optional kurze Pause, dann Read zum Verifizieren
+    await new Promise(resolve => setTimeout(resolve, 800));
+    const readDatagram = { cmd: Command.READ, id: identifier.id, data: null };
+    this.builder.build(readDatagram);
+    await this.send(this.builder);
+    console.log(`Read command for '${identifier.description}' sent.`);
 
-      let readDg;
-      try {
-        readDg = await this._receive({ timeoutMs: 8000, expect: { cmd: Command.RESPONSE, id: identifier.id } });
-      } catch (err) {
-        console.error(`Read after Write for '${identifier.description}' failed.`);
-        throw new RecoverableError(`Fallback Read failed for '${identifier.description}'`);
-      }
+    let readDg;
+    try {
+      readDg = await this._receive({ timeoutMs: 8000, expect: { cmd: Command.RESPONSE, id: identifier.id } });
+    } catch (err) {
+      console.error(`Read after Write for '${identifier.description}' failed.`);
+      throw new RecoverableError(`Fallback Read failed for '${identifier.description}'`);
+    }
 
-      if (
-        readDg &&
-        readDg.cmd === Command.RESPONSE &&
-        readDg.id === identifier.id &&
-        this._compareArrays(readDg.data, data)
-      ) {
-        console.log(`Read verification for '${identifier.description}' was successful.`);
-      } else {
-        console.error(
-          `Write & Read verification for '${identifier.description}' failed. ` +
-          `Sent data: ${data}, Got (Read): ${readDg ? readDg.data : "none"}`
-        );
-        throw new RecoverableError(`Write and Read verification failed for '${identifier.description}'`);
-      }
-    });
+    if (
+      readDg &&
+      readDg.cmd === Command.RESPONSE &&
+      readDg.id === identifier.id &&
+      this._compareArrays(readDg.data, data)
+    ) {
+      console.log(`Read verification for '${identifier.description}' was successful.`);
+    } else {
+      console.error(
+        `Write & Read verification for '${identifier.description}' failed. ` +
+        `Sent data: ${data}, Got (Read): ${readDg ? readDg.data : "none"}`
+      );
+      throw new RecoverableError(`Write and Read verification failed for '${identifier.description}'`);
+    }
   }
 
   async query(identifier) {
-    return this._enqueueRequest(async () => {
-      if (typeof identifier !== 'object' || !('id' in identifier && 'type' in identifier)) {
-        throw new Error(`Invalid or unknown identifier: ${JSON.stringify(identifier)}`);
+    return this._enqueueRequest(() => this._queryNow(identifier));
+  }
+
+  async _queryNow(identifier, freshStatus = false) {
+    if (typeof identifier !== 'object' || !('id' in identifier && 'type' in identifier)) {
+      throw new Error(`Invalid or unknown identifier: ${JSON.stringify(identifier)}`);
+    }
+
+    const { id: numericId, type: dataTypeHandler, enumMapping } = identifier;
+
+    const [cachedDg, found] = freshStatus ? [null, false] : this.cache.get(numericId);
+    if (found) {
+      if (dataTypeHandler) {
+        return this._processDataHandler(cachedDg, dataTypeHandler, enumMapping);
       }
+      return cachedDg;
+    }
 
-      const { id: numericId, type: dataTypeHandler, enumMapping } = identifier;
+    this.builder.build({ cmd: Command.READ, id: numericId, data: null });
 
-      const [cachedDg, found] = this.cache.get(numericId);
-      if (found) {
+    const operation = async () => {
+      await this.send(this.builder);
+      const requestSocket = this.conn;
+
+      // WARTEN bis *passende* Antwort kommt
+      const dg = await this._receive({ timeoutMs: RECEIVE_TIMEOUT, expect: { cmd: Command.RESPONSE, id: numericId } });
+
+      // Mit Expectation-Matching sind Mismatch-Fälle sehr unwahrscheinlich,
+      // die Prüfung bleibt aber als Sicherheitsnetz bestehen:
+      if (dg.cmd === Command.RESPONSE && dg.id === numericId) {
+        // Decode before caching: even a CRC-valid frame can be truncated.
+        const status = freshStatus ? dg.uint32() : undefined;
+        if (status === 0 && requestSocket !== this.conn) {
+          throw new RecoverableError('Connection changed during battery status read');
+        }
+        this.cache.put(dg);
+        this.cache.cleanup();
+        if (freshStatus) return status;
+
         if (dataTypeHandler) {
-          return this._processDataHandler(cachedDg, dataTypeHandler, enumMapping);
+          return this._processDataHandler(dg, dataTypeHandler, enumMapping);
         }
-        return cachedDg;
+        return dg;
+      } else {
+        throw new RecoverableError(
+          `Mismatch between requested id '${numericId}' and response id '${dg ? JSON.stringify(dg) : 'undefined'}'`
+        );
       }
+    };
 
-      this.builder.build({ cmd: Command.READ, id: numericId, data: null });
-
-      const operation = async () => {
-        await this.send(this.builder);
-
-        // WARTEN bis *passende* Antwort kommt
-        const dg = await this._receive({ timeoutMs: RECEIVE_TIMEOUT, expect: { cmd: Command.RESPONSE, id: numericId } });
-
-        // Mit Expectation-Matching sind Mismatch-Fälle sehr unwahrscheinlich,
-        // die Prüfung bleibt aber als Sicherheitsnetz bestehen:
-        if (dg.cmd === Command.RESPONSE && dg.id === numericId) {
-          this.cache.put(dg);
-          this.cache.cleanup();
-
-          if (dataTypeHandler) {
-            return this._processDataHandler(dg, dataTypeHandler, enumMapping);
-          }
-          return dg;
-        } else {
-          throw new RecoverableError(
-            `Mismatch between requested id '${numericId}' and response id '${dg ? JSON.stringify(dg) : 'undefined'}'`
-          );
-        }
-      };
-
-      return await this.retryOperation(operation);
-    });
+    // Do not retry failed status evidence into an authorization.
+    return freshStatus ? operation() : this.retryOperation(operation);
   }
 
   _enqueueRequest(fn) {

@@ -314,20 +314,20 @@ describe('Connection write pre-check (battery status)', () => {
         const conn = new Connection('localhost', 12345, 1000);
 
         // Battery not normal, and strategy currently EXTERNAL
-        conn.query = jest.fn(async (identifier) => {
+        conn._queryNow = jest.fn(async (identifier) => {
             if (identifier.id === Identifier.BATTERY_STATUS.id) return 1;
             if (identifier.id === Identifier.POWER_MNG_SOC_STRATEGY.id) return SOCStrategy.EXTERNAL;
             throw new Error(`Unexpected query id: ${identifier.id}`);
         });
 
-        conn._enqueueWriteOperation = jest.fn(async () => undefined);
+        conn._writeAndVerify = jest.fn(async () => undefined);
 
         await expect(conn.write(Identifier.POWER_MNG_USE_GRID_POWER_ENABLE, true)).rejects.toMatchObject({
             code: 'BATTERY_NOT_NORMAL'
         });
 
-        expect(conn._enqueueWriteOperation).toHaveBeenCalledTimes(1);
-        expect(conn._enqueueWriteOperation).toHaveBeenCalledWith(
+        expect(conn._writeAndVerify).toHaveBeenCalledTimes(1);
+        expect(conn._writeAndVerify).toHaveBeenCalledWith(
             Identifier.POWER_MNG_SOC_STRATEGY,
             expect.objectContaining({
                 cmd: Command.WRITE,
@@ -341,19 +341,19 @@ describe('Connection write pre-check (battery status)', () => {
     test('does not rewrite strategy if already INTERNAL, but still throws BATTERY_NOT_NORMAL', async () => {
         const conn = new Connection('localhost', 12345, 1000);
 
-        conn.query = jest.fn(async (identifier) => {
+        conn._queryNow = jest.fn(async (identifier) => {
             if (identifier.id === Identifier.BATTERY_STATUS.id) return 2048;
             if (identifier.id === Identifier.POWER_MNG_SOC_STRATEGY.id) return SOCStrategy.INTERNAL;
             throw new Error(`Unexpected query id: ${identifier.id}`);
         });
 
-        conn._enqueueWriteOperation = jest.fn(async () => undefined);
+        conn._writeAndVerify = jest.fn(async () => undefined);
 
         await expect(conn.write(Identifier.POWER_MNG_USE_GRID_POWER_ENABLE, true)).rejects.toMatchObject({
             code: 'BATTERY_NOT_NORMAL'
         });
 
-        expect(conn._enqueueWriteOperation).not.toHaveBeenCalled();
+        expect(conn._writeAndVerify).not.toHaveBeenCalled();
     });
 
     test.each([
@@ -367,10 +367,10 @@ describe('Connection write pre-check (battery status)', () => {
         ['failed handover', 8, SOCStrategy.EXTERNAL, true]
     ])('%s (status %i, strategy %i) blocks the requested write', async (_, status, strategy, fail = false) => {
         const conn = new Connection('localhost', 12345, 1000);
-        conn.query = jest.fn().mockResolvedValueOnce(status).mockResolvedValueOnce(strategy);
+        conn._queryNow = jest.fn().mockResolvedValueOnce(status).mockResolvedValueOnce(strategy);
 
         const events = [];
-        conn._enqueueWriteOperation = jest.fn(async () => {
+        conn._writeAndVerify = jest.fn(async () => {
             await new Promise(resolve => setImmediate(resolve));
             events.push('handover');
             if (fail) throw new Error('Handover failed');
@@ -380,16 +380,16 @@ describe('Connection write pre-check (battery status)', () => {
         await expect(request).rejects.toMatchObject({ code: 'BATTERY_NOT_NORMAL' });
         events.push('rejected');
 
-        expect(conn.query).toHaveBeenNthCalledWith(1, Identifier.BATTERY_STATUS);
-        expect(conn.query).toHaveBeenNthCalledWith(2, expect.objectContaining({
+        expect(conn._queryNow).toHaveBeenNthCalledWith(1, Identifier.BATTERY_STATUS, true);
+        expect(conn._queryNow).toHaveBeenNthCalledWith(2, expect.objectContaining({
             id: Identifier.POWER_MNG_SOC_STRATEGY.id, enumMapping: null
         }));
         if (strategy === SOCStrategy.INTERNAL) {
-            expect(conn._enqueueWriteOperation).not.toHaveBeenCalled();
+            expect(conn._writeAndVerify).not.toHaveBeenCalled();
         } else {
             expect(events).toEqual(['handover', 'rejected']);
-            expect(conn._enqueueWriteOperation).toHaveBeenCalledTimes(1);
-            expect(conn._enqueueWriteOperation).toHaveBeenCalledWith(
+            expect(conn._writeAndVerify).toHaveBeenCalledTimes(1);
+            expect(conn._writeAndVerify).toHaveBeenCalledWith(
                 Identifier.POWER_MNG_SOC_STRATEGY,
                 { cmd: Command.WRITE, id: Identifier.POWER_MNG_SOC_STRATEGY.id, data: [SOCStrategy.INTERNAL] },
                 [SOCStrategy.INTERNAL]
