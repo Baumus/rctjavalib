@@ -41,6 +41,102 @@ describe('write dispatch status', () => {
     const read = ['read status', 'read strategy'];
     const attempt = [...read, 'write strategy:' + SOCStrategy.INTERNAL];
     const verify = [...attempt, 'read strategy'];
+    const on = { identifier: target, value: true };
+    const off = { identifier: target, value: false };
+    const cycle = n => ['read status', 'write target:' + n, 'read target'];
+
+    test('concurrent plans run in FIFO order without interleaving and check each step', async () => {
+        replies.push(normal, [1], normal, [0], normal, [1]);
+        const active = conn.writeMode([on, off]);
+        const queued = conn.writeMode([on]);
+        await jest.advanceTimersByTimeAsync(2500);
+        expect(await active).toEqual({ outcome: 'verified', verified: 2 });
+        expect(await queued).toEqual({ outcome: 'verified', verified: 1 });
+        expect(trace).toEqual([...cycle(1), ...cycle(0), ...cycle(1)]);
+    });
+
+    test('abort while awaiting normal evidence stops dispatch', async () => {
+        const controller = new AbortController();
+        replies.push(normal);
+        const pending = conn.writeMode([on], { signal: controller.signal });
+        controller.abort();
+        await jest.advanceTimersByTimeAsync(5);
+        expect(await pending).toEqual({ outcome: 'cancelled', verified: 0 });
+        expect(trace).toEqual(['read status']);
+    });
+
+    test('cancelModeRequests stops both active tail and queued plan', async () => {
+        replies.push(normal, [1]);
+        const active = conn.writeMode([on, off]);
+        const queued = conn.writeMode([off]);
+        await jest.advanceTimersByTimeAsync(50);
+        conn.cancelModeRequests();
+        await jest.advanceTimersByTimeAsync(800);
+        expect(await active).toEqual({ outcome: 'unknown', verified: 0 });
+        expect(await queued).toEqual({ outcome: 'cancelled', verified: 0 });
+        expect(trace).toEqual(cycle(1));
+    });
+
+    test('failed second readback is uncertain; no rollback or tail', async () => {
+        replies.push(normal, [1], normal, [1]);
+        const pending = conn.writeMode([on, off, on]);
+        await jest.advanceTimersByTimeAsync(1700);
+        expect(await pending).toMatchObject({ outcome: 'unknown', verified: 1 });
+        expect(trace).toEqual([...cycle(1), ...cycle(0)]);
+    });
+
+    test('protection precedes rejection; connection loss invalidates queued plan and old socket replies', async () => {
+        const { EventEmitter } = require('events');
+        const dial = jest.spyOn(require('net'), 'createConnection').mockImplementation(() =>
+            Object.assign(new EventEmitter(), { setKeepAlive: jest.fn(), destroyed: false }));
+        async function connect() {
+            const ready = conn.connect();
+            conn.conn.emit('connect');
+            await ready;
+            return conn.conn;
+        }
+        try {
+            conn.conn = null;
+            const old = await connect();
+            replies.push(normal, [1], [0, 0, 0, 8], [SOCStrategy.EXTERNAL], [SOCStrategy.INTERNAL]);
+            const active = conn.writeMode([on, off, off]).catch(error => {
+                trace.push('reject');
+                return error;
+            });
+            const queued = conn.writeMode([off, on]);
+            await jest.advanceTimersByTimeAsync(900);
+            expect(trace).toEqual([...cycle(1), ...attempt]);
+            old.destroyed = true;
+            old.emit('close');
+            await connect();
+            await jest.advanceTimersByTimeAsync(800);
+            expect(await active).toMatchObject({ code: 'BATTERY_NOT_NORMAL',
+                handover: 'verified', modeResult: { outcome: 'partial', verified: 1 } });
+            expect(await queued).toEqual({ outcome: 'cancelled', verified: 0 });
+            replies.push(normal, [1]);
+            const interrupted = conn.writeMode([on, off]);
+            await jest.advanceTimersByTimeAsync(50);
+            conn.conn.destroyed = true;
+            conn.conn.emit('close');
+            await connect();
+            await jest.advanceTimersByTimeAsync(810);
+            expect(await interrupted).toEqual({ outcome: 'unknown', verified: 0 });
+            const fresh = conn.writeMode([off]);
+            await jest.advanceTimersByTimeAsync(1);
+            const receive = jest.spyOn(conn, '_onData');
+            old.emit('data', Buffer.from([1]));
+            old.emit('close');
+            expect(receive).not.toHaveBeenCalled();
+            conn._handleDatagram(new Datagram(Command.RESPONSE, status.id, normal));
+            replies.push([0]);
+            await jest.advanceTimersByTimeAsync(810);
+            expect(await fresh).toEqual({ outcome: 'verified', verified: 1 });
+            expect(trace).toEqual([...cycle(1), ...verify, 'reject', ...cycle(1), ...cycle(0)]);
+        } finally {
+            dial.mockRestore();
+        }
+    });
+
     test.each([
         ['already internal', [[SOCStrategy.INTERNAL]], null, read, 'already_internal'],
         ['strategy read failure', [new Error('offline')], null, read, 'unknown'],
