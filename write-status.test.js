@@ -7,7 +7,7 @@ const target = Identifier.POWER_MNG_USE_GRID_POWER_ENABLE;
 const normal = [0, 0, 0, 0];
 
 describe('write dispatch status', () => {
-    let conn, trace, replies;
+    let conn, trace, replies, writeFailure;
 
     beforeEach(() => {
         jest.useFakeTimers();
@@ -15,12 +15,14 @@ describe('write dispatch status', () => {
         conn.conn = { destroyed: false };
         trace = [];
         replies = [];
+        writeFailure = null;
         const names = new Map([[status.id, 'status'], [strategy.id, 'strategy'], [target.id, 'target']]);
         let frame;
         conn.builder.build = dg => { frame = dg; };
         conn.send = jest.fn(async () => {
             const { cmd, id, data } = frame;
             trace.push(cmd === Command.READ ? 'read ' + names.get(id) : 'write ' + names.get(id) + ':' + data);
+            if (cmd === Command.WRITE && writeFailure) throw writeFailure;
             if (cmd === Command.READ && replies.length) {
                 const reply = replies.shift();
                 if (reply instanceof Error) throw reply;
@@ -32,6 +34,42 @@ describe('write dispatch status', () => {
     afterEach(() => {
         jest.clearAllTimers();
         jest.useRealTimers();
+    });
+
+    const read = ['read status', 'read strategy'];
+    const attempt = [...read, 'write strategy:' + SOCStrategy.INTERNAL];
+    const verify = [...attempt, 'read strategy'];
+    test.each([
+        ['already internal', [[SOCStrategy.INTERNAL]], null, read, 'already_internal'],
+        ['strategy read failure', [new Error('offline')], null, read, 'unknown'],
+        ['write failure', [[SOCStrategy.EXTERNAL]], new Error('offline'), attempt, 'write_failed'],
+        ['readback timeout', [[SOCStrategy.EXTERNAL]], null, verify, 'unknown'],
+        ['readback mismatch', [[SOCStrategy.EXTERNAL], [SOCStrategy.EXTERNAL]], null, verify, 'verification_failed'],
+        ['verified', [[SOCStrategy.EXTERNAL], [SOCStrategy.INTERNAL]], null, verify, 'verified']
+    ])('protective handover: %s', async (_, responses, failure, expected, outcome) => {
+        replies.push([0, 0, 0, 8], ...responses);
+        writeFailure = failure;
+        const request = conn.write(target, true).catch(error => {
+            trace.push('reject');
+            return error;
+        });
+        await jest.advanceTimersByTimeAsync(9000);
+        const error = await request;
+        expect(trace).toEqual([...expected, 'reject']);
+        expect(error).toBeInstanceOf(Error);
+        expect(error.code).toBe('BATTERY_NOT_NORMAL');
+        expect(error.handover).toBe(outcome);
+    });
+
+    test('queued writes distinguish cached INTERNAL from a previous verified handover', async () => {
+        const internal = [SOCStrategy.INTERNAL];
+        replies.push([0, 0, 0, 8], [SOCStrategy.EXTERNAL], internal,
+            [0, 0, 0, 8], internal, [0, 0, 0, 8]);
+        const requests = ['verified', 'already_internal', 'already_internal'].map(handover =>
+            expect(conn.write(target, true)).rejects.toMatchObject({ code: 'BATTERY_NOT_NORMAL', handover }));
+        await jest.advanceTimersByTimeAsync(810);
+        await Promise.all(requests);
+        expect(trace).toEqual([...verify, ...read, 'read status']);
     });
 
     async function prime() {

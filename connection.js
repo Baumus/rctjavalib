@@ -16,6 +16,9 @@ const KEEPALIVE_INTERVAL = Number(process.env.KEEPALIVE_INTERVAL || 15000);
 const _connectionPool = new Map();
 
 class Connection {
+  // Only the active FIFO job can contribute evidence to its rejection.
+  #handover = null;
+
   constructor(host, port, cacheDuration, cacheMaxSize = 1000) {
     this.host = host;
     this.port = port;
@@ -368,8 +371,11 @@ class Connection {
   // Already inside the write job: never enqueue a nested request here.
   async _writeAndVerify(identifier, datagram, data) {
     // 1) Write
+    // A failed send leaves delivery uncertain; only a matching readback verifies it.
+    if (this.#handover) this.#handover = 'write_failed';
     this.builder.build(datagram);
     await this.send(this.builder);
+    if (this.#handover) this.#handover = 'unknown';
     console.log(`Write command for '${identifier.description}' sent.`);
 
     // 2) Optional kurze Pause, dann Read zum Verifizieren
@@ -393,8 +399,10 @@ class Connection {
       readDg.id === identifier.id &&
       this._compareArrays(readDg.data, data)
     ) {
+      if (this.#handover) this.#handover = 'verified';
       console.log(`Read verification for '${identifier.description}' was successful.`);
     } else {
+      if (this.#handover) this.#handover = 'verification_failed';
       console.error(
         `Write & Read verification for '${identifier.description}' failed. ` +
         `Sent data: ${data}, Got (Read): ${readDg ? readDg.data : "none"}`
@@ -441,7 +449,10 @@ class Connection {
         }
         this.cache.put(dg);
         this.cache.cleanup();
-        if (freshStatus) return status;
+        if (freshStatus) {
+          if (status !== 0) this.#handover = 'unknown';
+          return status;
+        }
 
         if (dataTypeHandler) {
           return this._processDataHandler(dg, dataTypeHandler, enumMapping);
@@ -476,8 +487,12 @@ class Connection {
         const result = await job.fn();
         job.resolve(result);
       } catch (err) {
+        if (this.#handover && err?.code === 'BATTERY_NOT_NORMAL') {
+          err.handover = this.#handover;
+        }
         job.reject(err);
       }
+      this.#handover = null;
       this._activeRequests--;
       this.setIdleTimeout(); // nach jedem Request
       if (this._pendingClose && this._activeRequests === 0) {
@@ -496,6 +511,9 @@ class Connection {
 
     if (dataTypeHandler === 'enum') {
       const enumValue = dg.uint8();
+      if (this.#handover && dg.id === Identifier.POWER_MNG_SOC_STRATEGY.id && enumValue === SOCStrategy.INTERNAL) {
+        this.#handover = 'already_internal';
+      }
       return enumMapping ? enumMapping(enumValue) : enumValue;
     }
 
