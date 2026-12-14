@@ -365,6 +365,8 @@ class Connection {
     if (!checkedSocket || checkedSocket !== this.conn || checkedSocket.destroyed) {
       throw new RecoverableError('Connection changed after battery status read');
     }
+    // Ordinary dispatch only. A failed verification can still mean the device changed.
+    this.cache.entries.delete(identifier.id);
     return this._writeAndVerify(identifier, datagram, data);
   }
 

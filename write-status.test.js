@@ -6,12 +6,14 @@ const strategy = Identifier.POWER_MNG_SOC_STRATEGY;
 const target = Identifier.POWER_MNG_USE_GRID_POWER_ENABLE;
 const normal = [0, 0, 0, 0];
 
+let port = 12345;
+
 describe('write dispatch status', () => {
     let conn, trace, replies, writeFailure;
 
     beforeEach(() => {
         jest.useFakeTimers();
-        conn = new Connection('offline.invalid', 12345, 5000);
+        conn = Connection.getPooledConnection('offline.invalid', ++port, 5000);
         conn.conn = { destroyed: false };
         trace = [];
         replies = [];
@@ -101,6 +103,37 @@ describe('write dispatch status', () => {
         expect(await request).toMatchObject({ code: 'BATTERY_NOT_NORMAL' });
         expect(trace).toEqual([...beforeVerification, 'read strategy', 'reject']);
         expect(await conn.query(status)).toBe(value);
+    });
+
+    test.each([
+        ['verified', [[1]], 1],
+        ['mismatch', [[0]], 0],
+        ['timeout', [], 0]
+    ])('ordinary write invalidates pooled aliases: %s', async (scenario, verification, actual) => {
+        const peer = Connection.getPooledConnection('offline.invalid', port, 5000);
+        expect(peer).toBe(conn);
+        const alias = { ...target };
+        replies.push([0], [SOCStrategy.INTERNAL]);
+        const old = peer.query(alias);
+        const unrelated = conn.query(strategy);
+        await jest.advanceTimersByTimeAsync(5);
+        expect(await old).toBe(0);
+        const previous = await unrelated;
+
+        replies.push(normal, ...verification);
+        if (scenario !== 'timeout') replies.push([actual]);
+        const outcome = conn.write(target, true).catch(error => error);
+        const next = peer.query(alias);
+        // For timeout, supply the next reader only once the verification read has been sent.
+        await jest.advanceTimersByTimeAsync(810);
+        if (scenario === 'timeout') replies.push([actual]);
+        if (scenario !== 'timeout') expect(await peer.query(strategy)).toBe(previous);
+        else await jest.advanceTimersByTimeAsync(10001);
+        if (scenario === 'verified') expect(await outcome).toBeUndefined();
+        else expect(await outcome).toBeInstanceOf(Error);
+        expect(await next).toBe(actual);
+        expect(trace).toEqual(['read target', 'read strategy', 'read status',
+            'write target:1', 'read target', 'read target']);
     });
 
     test('normal dispatch and verification finish before queued telemetry', async () => {
