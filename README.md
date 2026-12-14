@@ -155,3 +155,27 @@ npm test
 ## Contributing
 
 Contributions are welcome! Please fork the repository, create a feature branch, and submit a pull request. Make sure to include tests for any new functionality.
+
+### Coordinated mode requests (Homey integration contract)
+
+Route both Flow and optimizer through **one pooled Connection per device**
+(same host and port, same process). Submit the complete ordered list once:
+`await connection.writeMode([{ identifier, value }, ...otherSteps], { signal })`.
+Use library descriptors and primitive values. Each plan occupies one FIFO job;
+every step uses the existing fresh battery check and verified write. Separate
+write() calls do not form a plan. Other clients are not coordinated.
+
+Abort a superseded plan via AbortController. On service entry, shutdown or
+restart call `connection.cancelModeRequests()` and stop accepting intents.
+Close and transport loss invalidate outstanding plans too. Reacquire from the
+pool after close. After recovery reconcile actual state and submit only a new
+decision; never persist or replay the tail. Cancellation is cooperative: it
+cannot recall sent bytes, interrupt verification or suppress protective INTERNAL.
+
+Inspect outcome and verified (length of the confirmed ordinary prefix):
+verified means all steps confirmed; cancelled/failed means stopped before
+ordinary dispatch; partial means a confirmed prefix then a stop before the next
+dispatch; unknown means the next write may have taken effect, even if a late
+readback matches. BATTERY_NOT_NORMAL still rejects after protective handling;
+inspect error.handover and error.modeResult (blocked or partial). No hardware
+atomicity, automatic rollback or guarantee of sustained power delivery.

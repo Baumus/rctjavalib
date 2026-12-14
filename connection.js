@@ -18,6 +18,8 @@ const _connectionPool = new Map();
 class Connection {
   // Only the active FIFO job can contribute evidence to its rejection.
   #handover = null;
+  #generation = 0;
+  #retired = false;
 
   constructor(host, port, cacheDuration, cacheMaxSize = 1000) {
     this.host = host;
@@ -69,11 +71,15 @@ class Connection {
   // Erzeuge Socket und behalte eine lokale Referenz, um Race-Conditions
   // mit spaeterem this.conn = null zu vermeiden (z. B. in Timern/close()).
   const socket = net.createConnection({ host: this.host, port: this.port });
+  if (this.conn) this.cancelModeRequests();
+  this.readBuffer = Buffer.alloc(0);
   this.conn = socket;
 
     // Einmalige Low-Level-Handler
-    socket.on('data', chunk => this._onData(chunk));
+    socket.on('data', chunk => { if (socket === this.conn) this._onData(chunk); });
     socket.on('error', err => {
+      if (socket !== this.conn) return;
+      this.cancelModeRequests();
       // Offene Waiter sauber ablehnen
       if (this._waiter) {
         const rej = this._waiter.reject;
@@ -82,6 +88,9 @@ class Connection {
       }
     });
     socket.on('close', () => {
+      if (socket !== this.conn) return;
+      this.conn = null;
+      this.cancelModeRequests();
       if (this._waiter) {
         const rej = this._waiter.reject;
         this._clearWaiter();
@@ -116,13 +125,14 @@ class Connection {
       socket.once('error', (err) => {
         clearTimeout(dialTimer);
         console.error('Connection error:', err);
-        this.close();
+        if (socket === this.conn) this.close();
         reject(err);
       });
     });
   }
 
   close() {
+    this.cancelModeRequests();
     if (this._idleTimeoutHandle) {
       clearTimeout(this._idleTimeoutHandle);
       this._idleTimeoutHandle = null;
@@ -135,6 +145,7 @@ class Connection {
   }
 
   _doClose() {
+    this.#retired = true;
     if (this.conn) {
       this.conn.end();
       this.conn.destroy();
@@ -286,7 +297,43 @@ class Connection {
     return this._enqueueRequest(() => this.#guardedWrite(identifier, value));
   }
 
-  async #guardedWrite(identifier, value) {
+  cancelModeRequests() {
+    this.#generation++;
+  }
+
+  async writeMode(steps, { signal } = {}) {
+    if (!Array.isArray(steps) || !steps.length) throw new TypeError('Expected mode steps');
+    const plan = Array.from(steps, ({ identifier, value }) => ({ identifier: { ...identifier }, value }));
+    const generation = this.#generation;
+    const obsolete = () => this.#retired || this._pendingClose || signal?.aborted ||
+      generation !== this.#generation || this.conn?.destroyed;
+
+    return this._enqueueRequest(async () => {
+      let verified = 0;
+      const interrupted = () => ({ outcome: verified ? 'partial' : 'cancelled', verified });
+      for (const { identifier, value } of plan) {
+        if (obsolete()) return interrupted();
+        const step = { obsolete, dispatched: false };
+        try {
+          await this.#guardedWrite(identifier, value, step);
+        } catch (error) {
+          // Preserve the original rejection and let the FIFO attach handover evidence.
+          if (error.code === 'BATTERY_NOT_NORMAL') {
+            error.modeResult = { outcome: verified ? 'partial' : 'blocked', verified };
+            throw error;
+          }
+          if (step.dispatched) return { outcome: 'unknown', verified, error };
+          if (obsolete()) return interrupted();
+          return { outcome: verified ? 'partial' : 'failed', verified, error };
+        }
+        if (obsolete()) return { outcome: 'unknown', verified };
+        verified++;
+      }
+      return { outcome: 'verified', verified };
+    });
+  }
+
+  async #guardedWrite(identifier, value, step) {
 
     // Pre-Check – if battery is not in normal operation mode, force the SoC strategy to INTERNAL (if needed)
     // and only then reject the write operation.
@@ -364,6 +411,10 @@ class Connection {
     // send() may reconnect. Never carry normal evidence across a socket change.
     if (!checkedSocket || checkedSocket !== this.conn || checkedSocket.destroyed) {
       throw new RecoverableError('Connection changed after battery status read');
+    }
+    if (step) {
+      if (step.obsolete()) throw new Error('Obsolete mode request');
+      step.dispatched = true;
     }
     // Ordinary dispatch only. A failed verification can still mean the device changed.
     this.cache.entries.delete(identifier.id);
