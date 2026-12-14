@@ -70,6 +70,18 @@ When the reported battery status is nonzero, `Connection.write` never sends the 
 
 Before rejecting with `BATTERY_NOT_NORMAL`, the library reads the SoC strategy. If it is not already `INTERNAL`, the library waits for one protective write to `INTERNAL`. If it is already `INTERNAL`, no write is needed. A failed strategy read or handover still results in the same rejection. The rejection does not confirm that the handover succeeded.
 
+On this rejection, inspect the optional `error.handover` field for evidence from the same queued write:
+
+| Value | Observation |
+| --- | --- |
+| `already_internal` | Strategy decoded as INTERNAL, possibly from cache. No protective write was needed. |
+| `verified` | The protective write's readback matched INTERNAL. |
+| `write_failed` | Building or sending the protective write failed. Delivery is uncertain. |
+| `verification_failed` | Readback did not match the protective write. |
+| `unknown` | No conclusive observation, including strategy read or readback failure. |
+
+Treat an absent field as unknown. Even a matching readback is not proof of the current device state. These diagnostics do not authorize a retry or a compensating write.
+
 ### Connection Pooling (Recommended)
 
 For efficient and robust communication, rctjavalib supports transparent connection pooling.
