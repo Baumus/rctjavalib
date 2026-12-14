@@ -45,13 +45,13 @@ describe('write dispatch status', () => {
     const off = { identifier: target, value: false };
     const cycle = n => ['read status', 'write target:' + n, 'read target'];
 
-    test('Flow and optimizer keep whole FIFO slots and check each step', async () => {
+    test('concurrent plans run in FIFO order without interleaving and check each step', async () => {
         replies.push(normal, [1], normal, [0], normal, [1]);
-        const flow = conn.writeMode([on, off]);
-        const optimizer = conn.writeMode([on]);
+        const active = conn.writeMode([on, off]);
+        const queued = conn.writeMode([on]);
         await jest.advanceTimersByTimeAsync(2500);
-        expect(await flow).toEqual({ outcome: 'verified', verified: 2 });
-        expect(await optimizer).toEqual({ outcome: 'verified', verified: 1 });
+        expect(await active).toEqual({ outcome: 'verified', verified: 2 });
+        expect(await queued).toEqual({ outcome: 'verified', verified: 1 });
         expect(trace).toEqual([...cycle(1), ...cycle(0), ...cycle(1)]);
     });
 
@@ -65,7 +65,7 @@ describe('write dispatch status', () => {
         expect(trace).toEqual(['read status']);
     });
 
-    test('service invalidation stops both active tail and queued plan', async () => {
+    test('cancelModeRequests stops both active tail and queued plan', async () => {
         replies.push(normal, [1]);
         const active = conn.writeMode([on, off]);
         const queued = conn.writeMode([off]);
@@ -85,7 +85,7 @@ describe('write dispatch status', () => {
         expect(trace).toEqual([...cycle(1), ...cycle(0)]);
     });
 
-    test('protection precedes rejection; loss drops competition and old socket replies', async () => {
+    test('protection precedes rejection; connection loss invalidates queued plan and old socket replies', async () => {
         const { EventEmitter } = require('events');
         const dial = jest.spyOn(require('net'), 'createConnection').mockImplementation(() =>
             Object.assign(new EventEmitter(), { setKeepAlive: jest.fn(), destroyed: false }));
@@ -99,20 +99,20 @@ describe('write dispatch status', () => {
             conn.conn = null;
             const old = await connect();
             replies.push(normal, [1], [0, 0, 0, 8], [SOCStrategy.EXTERNAL], [SOCStrategy.INTERNAL]);
-            const flow = conn.writeMode([on, off, off]).catch(error => {
+            const active = conn.writeMode([on, off, off]).catch(error => {
                 trace.push('reject');
                 return error;
             });
-            const optimizer = conn.writeMode([off, on]);
+            const queued = conn.writeMode([off, on]);
             await jest.advanceTimersByTimeAsync(900);
             expect(trace).toEqual([...cycle(1), ...attempt]);
             old.destroyed = true;
             old.emit('close');
             await connect();
             await jest.advanceTimersByTimeAsync(800);
-            expect(await flow).toMatchObject({ code: 'BATTERY_NOT_NORMAL',
+            expect(await active).toMatchObject({ code: 'BATTERY_NOT_NORMAL',
                 handover: 'verified', modeResult: { outcome: 'partial', verified: 1 } });
-            expect(await optimizer).toEqual({ outcome: 'cancelled', verified: 0 });
+            expect(await queued).toEqual({ outcome: 'cancelled', verified: 0 });
             replies.push(normal, [1]);
             const interrupted = conn.writeMode([on, off]);
             await jest.advanceTimersByTimeAsync(50);
