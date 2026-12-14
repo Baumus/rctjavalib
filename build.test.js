@@ -355,6 +355,47 @@ describe('Connection write pre-check (battery status)', () => {
 
         expect(conn._enqueueWriteOperation).not.toHaveBeenCalled();
     });
+
+    test.each([
+        ['calibration charge', 8, SOCStrategy.INTERNAL],
+        ['calibration charge', 8, SOCStrategy.EXTERNAL],
+        ['calibration discharge', 1024, SOCStrategy.INTERNAL],
+        ['calibration discharge', 1024, SOCStrategy.EXTERNAL],
+        ['balancing', 2048, SOCStrategy.EXTERNAL],
+        ['unknown', 4096, SOCStrategy.INTERNAL],
+        ['unknown', 4096, SOCStrategy.EXTERNAL],
+        ['failed handover', 8, SOCStrategy.EXTERNAL, true]
+    ])('%s (status %i, strategy %i) blocks the requested write', async (_, status, strategy, fail = false) => {
+        const conn = new Connection('localhost', 12345, 1000);
+        conn.query = jest.fn().mockResolvedValueOnce(status).mockResolvedValueOnce(strategy);
+
+        const events = [];
+        conn._enqueueWriteOperation = jest.fn(async () => {
+            await new Promise(resolve => setImmediate(resolve));
+            events.push('handover');
+            if (fail) throw new Error('Handover failed');
+        });
+
+        const request = conn.write(Identifier.POWER_MNG_USE_GRID_POWER_ENABLE, true);
+        await expect(request).rejects.toMatchObject({ code: 'BATTERY_NOT_NORMAL' });
+        events.push('rejected');
+
+        expect(conn.query).toHaveBeenNthCalledWith(1, Identifier.BATTERY_STATUS);
+        expect(conn.query).toHaveBeenNthCalledWith(2, expect.objectContaining({
+            id: Identifier.POWER_MNG_SOC_STRATEGY.id, enumMapping: null
+        }));
+        if (strategy === SOCStrategy.INTERNAL) {
+            expect(conn._enqueueWriteOperation).not.toHaveBeenCalled();
+        } else {
+            expect(events).toEqual(['handover', 'rejected']);
+            expect(conn._enqueueWriteOperation).toHaveBeenCalledTimes(1);
+            expect(conn._enqueueWriteOperation).toHaveBeenCalledWith(
+                Identifier.POWER_MNG_SOC_STRATEGY,
+                { cmd: Command.WRITE, id: Identifier.POWER_MNG_SOC_STRATEGY.id, data: [SOCStrategy.INTERNAL] },
+                [SOCStrategy.INTERNAL]
+            );
+        }
+    });
 });
 
 describe('Battery tower 2 identifier safety', () => {

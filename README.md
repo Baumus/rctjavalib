@@ -62,6 +62,12 @@ This example demonstrates how to establish a connection, query the power generat
 
 **⚠️ Important Disclaimer**: While this library includes safeguards for writing methods to prevent invalid commands, **any use of the writing functionality is entirely at your own risk**. I take no responsibility for errors, incorrect configurations, or harm caused to the inverter as a result of writing variables. Ensure you fully understand the implications of the commands you send before using them. **Use writing features with caution** — **no guarantees are provided!**
 
+### Battery status and rejected writes
+
+When the reported battery status is nonzero, `Connection.write` never queues the requested write. This includes calibration charge (8), calibration discharge (1024), balancing (2048) and unknown nonzero values.
+
+Before rejecting with `BATTERY_NOT_NORMAL`, the library reads the SoC strategy. If it is not already `INTERNAL`, the library waits for one protective write to `INTERNAL`. If it is already `INTERNAL`, no write is needed. A failed strategy read or handover still results in the same rejection. The rejection does not confirm that the handover succeeded.
+
 ### Connection Pooling (Recommended)
 
 For efficient and robust communication, rctjavalib supports transparent connection pooling.
