@@ -268,6 +268,31 @@ class Connection {
     });
   }
 
+  async _sendRead(expect, timeoutMs, receiveError) {
+    if (!this.conn || this.conn.destroyed) await this.connect();
+    if (this._waiter) throw new Error('Another request is already waiting for a response');
+
+    // A reply can be processed before the socket write callback settles.
+    const response = this._receive({ timeoutMs, expect });
+    const waiter = this._waiter;
+    // The waiter can reject while send is still pending.
+    response.catch(() => {});
+    try {
+      await this.send(this.builder);
+    } catch (error) {
+      if (this._waiter === waiter) {
+        this._clearWaiter();
+        waiter.reject(error);
+      }
+      throw error;
+    }
+    try {
+      return await response;
+    } catch (error) {
+      throw receiveError ? receiveError(error) : error;
+    }
+  }
+
   async retryOperation(operation, retries = MAX_RETRIES, delay = INITIAL_BACKOFF) {
     let attempt = 0;
     let currentDelay = delay;
@@ -435,16 +460,12 @@ class Connection {
     await new Promise(resolve => setTimeout(resolve, 800));
     const readDatagram = { cmd: Command.READ, id: identifier.id, data: null };
     this.builder.build(readDatagram);
-    await this.send(this.builder);
-    console.log(`Read command for '${identifier.description}' sent.`);
-
-    let readDg;
-    try {
-      readDg = await this._receive({ timeoutMs: 8000, expect: { cmd: Command.RESPONSE, id: identifier.id } });
-    } catch (err) {
+    const readDg = await this._sendRead({ cmd: Command.RESPONSE, id: identifier.id }, 8000, cause => {
       console.error(`Read after Write for '${identifier.description}' failed.`);
-      throw new RecoverableError(`Fallback Read failed for '${identifier.description}'`);
-    }
+      const error = new RecoverableError(`Fallback Read failed for '${identifier.description}'`);
+      error.cause = cause;
+      return error;
+    });
 
     if (
       readDg &&
@@ -486,11 +507,9 @@ class Connection {
     this.builder.build({ cmd: Command.READ, id: numericId, data: null });
 
     const operation = async () => {
-      await this.send(this.builder);
+      if (!this.conn || this.conn.destroyed) await this.connect();
       const requestSocket = this.conn;
-
-      // WARTEN bis *passende* Antwort kommt
-      const dg = await this._receive({ timeoutMs: RECEIVE_TIMEOUT, expect: { cmd: Command.RESPONSE, id: numericId } });
+      const dg = await this._sendRead({ cmd: Command.RESPONSE, id: numericId }, RECEIVE_TIMEOUT);
 
       // Mit Expectation-Matching sind Mismatch-Fälle sehr unwahrscheinlich,
       // die Prüfung bleibt aber als Sicherheitsnetz bestehen:
