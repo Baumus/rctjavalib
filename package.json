@@ -1,6 +1,6 @@
 {
   "name": "rctjavalib",
-  "version": "1.0.0",
+  "version": "2.0.2",
   "description": "A library for communication with solar power inverters of the RCT power brand, not endorsed by or affiliated with the eponymous company.",
   "main": "index.js",
   "scripts": {
