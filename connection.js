@@ -71,8 +71,8 @@ class Connection {
 
   // Erzeuge Socket und behalte eine lokale Referenz, um Race-Conditions
   // mit spaeterem this.conn = null zu vermeiden (z. B. in Timern/close()).
-  const dialAt = Date.now();
-  const trace = this._trace;
+    const dialAt = Date.now();
+    const trace = this._trace;
   const socket = net.createConnection({ host: this.host, port: this.port });
   if (this.conn) this.cancelModeRequests();
   this.readBuffer = Buffer.alloc(0);
@@ -485,7 +485,7 @@ class Connection {
     await new Promise(resolve => setTimeout(resolve, 800));
     const readDatagram = { cmd: Command.READ, id: identifier.id, data: null };
     this.builder.build(readDatagram);
-    const readDg = await this._sendRead({ cmd: Command.RESPONSE, id: identifier.id }, 8000, cause => {
+    const readDg = await this._sendRead({ cmd: Command.RESPONSE, id: identifier.id }, 8000, (cause) => {
       console.error(`Read after Write for '${identifier.description}' failed.`);
       const error = new RecoverableError(`Fallback Read failed for '${identifier.description}'`);
       error.cause = cause;
@@ -569,7 +569,9 @@ class Connection {
   _enqueueRequest(fn) {
     this._activeRequests++;
     return new Promise((resolve, reject) => {
-      this._requestQueue.push({ fn, resolve, reject, queued: Date.now() });
+      this._requestQueue.push({
+        fn, resolve, reject, queued: Date.now(),
+      });
       this._processQueue();
     });
   }
@@ -581,7 +583,10 @@ class Connection {
     while (this._requestQueue.length > 0) {
       const job = this._requestQueue.shift();
       const at = Date.now();
-      const trace = this._trace = { at, queueMs: at - job.queued, dialMs: 0, rxMs: 0, retries: 0, timeouts: 0 };
+      const trace = {
+        at, queueMs: at - job.queued, dialMs: 0, rxMs: 0, retries: 0, timeouts: 0,
+      };
+      this._trace = trace;
       try {
         const result = await job.fn();
         job.resolve(result);
