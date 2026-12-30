@@ -32,6 +32,7 @@ class Connection {
     this.conn = null;
     this.readBuffer = Buffer.alloc(0);
 
+    this.transportEvents = [];
     this._requestQueue = [];
     this._processing = false;
 
@@ -70,6 +71,8 @@ class Connection {
 
   // Erzeuge Socket und behalte eine lokale Referenz, um Race-Conditions
   // mit spaeterem this.conn = null zu vermeiden (z. B. in Timern/close()).
+    const dialAt = Date.now();
+    const trace = this._trace;
   const socket = net.createConnection({ host: this.host, port: this.port });
   if (this.conn) this.cancelModeRequests();
   this.readBuffer = Buffer.alloc(0);
@@ -115,6 +118,7 @@ class Connection {
 
       socket.once('connect', () => {
         clearTimeout(dialTimer);
+        if (trace) trace.dialMs += Date.now() - dialAt;
         console.log('Connected successfully');
         // WICHTIG: KEIN socket.setTimeout(...) mehr für Inaktivität!
         socket.setKeepAlive(true, KEEPALIVE_INTERVAL); // hält NAT/GW/WR-Verbindung offen
@@ -257,15 +261,58 @@ class Connection {
         return true;
       };
 
+      const stream = this.conn;
       const timer = timeoutMs > 0 ? setTimeout(() => {
         if (this._waiter && this._waiter.reject === reject) {
           this._clearWaiter();
-          reject(new RecoverableError(`Receive timed out after ${timeoutMs} ms`));
+          // RCT responses identify registers, not requests. A late reply on
+          // this stream must never satisfy a subsequent read of the same ID.
+          if (stream && stream === this.conn && typeof stream.destroy === 'function') {
+            this.conn = null;
+            this.cancelModeRequests();
+            stream.destroy();
+          }
+          const error = new RecoverableError(`Receive timed out after ${timeoutMs} ms`);
+          error.code = 'RCT_RX_TIMEOUT';
+          if (this._trace) this._trace.timeouts++;
+          reject(error);
         }
       }, timeoutMs) : null;
 
       this._waiter = { resolve, reject, match, timer };
     });
+  }
+
+  async _sendRead(expect, timeoutMs, receiveError) {
+    if (!this.conn || this.conn.destroyed) await this.connect();
+    if (this._waiter) throw new Error('Another request is already waiting for a response');
+
+    // A reply can be processed before the socket write callback settles.
+    const started = Date.now();
+    const trace = this._trace;
+    const response = this._receive({ timeoutMs, expect }).finally(() => {
+      if (trace) {
+        trace.rxMs += Date.now() - started;
+        trace.register = expect.id;
+      }
+    });
+    const waiter = this._waiter;
+    // The waiter can reject while send is still pending.
+    response.catch(() => {});
+    try {
+      await this.send(this.builder);
+    } catch (error) {
+      if (this._waiter === waiter) {
+        this._clearWaiter();
+        waiter.reject(error);
+      }
+      throw error;
+    }
+    try {
+      return await response;
+    } catch (error) {
+      throw receiveError ? receiveError(error) : error;
+    }
   }
 
   async retryOperation(operation, retries = MAX_RETRIES, delay = INITIAL_BACKOFF) {
@@ -279,9 +326,12 @@ class Connection {
         if (error instanceof RecoverableError) {
           console.error(`Recoverable error during attempt ${attempt + 1} of ${retries}:`, error.message);
           attempt++;
+          if (this._trace) this._trace.cause = error.code || 'recoverable';
+          if (attempt >= 2 && error.code === 'RCT_RX_TIMEOUT') throw error;
           if (attempt < retries) {
             console.log(`Waiting ${currentDelay}ms before retrying...`);
             await new Promise(resolve => setTimeout(resolve, currentDelay));
+            if (this._trace) this._trace.retries++;
             currentDelay *= BACKOFF_MULTIPLIER;
           }
         } else {
@@ -435,16 +485,12 @@ class Connection {
     await new Promise(resolve => setTimeout(resolve, 800));
     const readDatagram = { cmd: Command.READ, id: identifier.id, data: null };
     this.builder.build(readDatagram);
-    await this.send(this.builder);
-    console.log(`Read command for '${identifier.description}' sent.`);
-
-    let readDg;
-    try {
-      readDg = await this._receive({ timeoutMs: 8000, expect: { cmd: Command.RESPONSE, id: identifier.id } });
-    } catch (err) {
+    const readDg = await this._sendRead({ cmd: Command.RESPONSE, id: identifier.id }, 8000, (cause) => {
       console.error(`Read after Write for '${identifier.description}' failed.`);
-      throw new RecoverableError(`Fallback Read failed for '${identifier.description}'`);
-    }
+      const error = new RecoverableError(`Fallback Read failed for '${identifier.description}'`);
+      error.cause = cause;
+      return error;
+    });
 
     if (
       readDg &&
@@ -486,11 +532,9 @@ class Connection {
     this.builder.build({ cmd: Command.READ, id: numericId, data: null });
 
     const operation = async () => {
-      await this.send(this.builder);
+      if (!this.conn || this.conn.destroyed) await this.connect();
       const requestSocket = this.conn;
-
-      // WARTEN bis *passende* Antwort kommt
-      const dg = await this._receive({ timeoutMs: RECEIVE_TIMEOUT, expect: { cmd: Command.RESPONSE, id: numericId } });
+      const dg = await this._sendRead({ cmd: Command.RESPONSE, id: numericId }, RECEIVE_TIMEOUT);
 
       // Mit Expectation-Matching sind Mismatch-Fälle sehr unwahrscheinlich,
       // die Prüfung bleibt aber als Sicherheitsnetz bestehen:
@@ -525,7 +569,9 @@ class Connection {
   _enqueueRequest(fn) {
     this._activeRequests++;
     return new Promise((resolve, reject) => {
-      this._requestQueue.push({ fn, resolve, reject });
+      this._requestQueue.push({
+        fn, resolve, reject, queued: Date.now(),
+      });
       this._processQueue();
     });
   }
@@ -536,6 +582,11 @@ class Connection {
 
     while (this._requestQueue.length > 0) {
       const job = this._requestQueue.shift();
+      const at = Date.now();
+      const trace = {
+        at, queueMs: at - job.queued, dialMs: 0, rxMs: 0, retries: 0, timeouts: 0,
+      };
+      this._trace = trace;
       try {
         const result = await job.fn();
         job.resolve(result);
@@ -543,9 +594,15 @@ class Connection {
         if (this.#handover && err?.code === 'BATTERY_NOT_NORMAL') {
           err.handover = this.#handover;
         }
+        trace.failure = err?.code || err?.name || 'error';
         job.reject(err);
       }
       this.#handover = null;
+      trace.totalMs = Date.now() - job.queued;
+      this._trace = null;
+      if (trace.totalMs >= 1000 || trace.failure || trace.cause || trace.timeouts) {
+        this.transportEvents = [...this.transportEvents.slice(-63), trace];
+      }
       this._activeRequests--;
       this.setIdleTimeout(); // nach jedem Request
       if (this._pendingClose && this._activeRequests === 0) {
