@@ -510,18 +510,19 @@ class Connection {
     }
   }
 
-  async query(identifier) {
-    return this._enqueueRequest(() => this._queryNow(identifier));
+  async query(identifier, options) {
+    const fresh = Boolean(options && typeof options === 'object' && options.fresh === true);
+    return this._enqueueRequest(() => this._queryNow(identifier, false, fresh));
   }
 
-  async _queryNow(identifier, freshStatus = false) {
+  async _queryNow(identifier, freshStatus = false, fresh = false) {
     if (typeof identifier !== 'object' || !('id' in identifier && 'type' in identifier)) {
       throw new Error(`Invalid or unknown identifier: ${JSON.stringify(identifier)}`);
     }
 
     const { id: numericId, type: dataTypeHandler, enumMapping } = identifier;
 
-    const [cachedDg, found] = freshStatus ? [null, false] : this.cache.get(numericId);
+    const [cachedDg, found] = (freshStatus || fresh) ? [null, false] : this.cache.get(numericId);
     if (found) {
       if (dataTypeHandler) {
         return this._processDataHandler(cachedDg, dataTypeHandler, enumMapping);
@@ -539,22 +540,25 @@ class Connection {
       // Mit Expectation-Matching sind Mismatch-Fälle sehr unwahrscheinlich,
       // die Prüfung bleibt aber als Sicherheitsnetz bestehen:
       if (dg.cmd === Command.RESPONSE && dg.id === numericId) {
-        // Decode before caching: even a CRC-valid frame can be truncated.
-        const status = freshStatus ? dg.uint32() : undefined;
-        if (status === 0 && requestSocket !== this.conn) {
-          throw new RecoverableError('Connection changed during battery status read');
-        }
-        this.cache.put(dg);
-        this.cache.cleanup();
         if (freshStatus) {
+          // Decode before caching: even a CRC-valid frame can be truncated.
+          const status = dg.uint32();
+          if (status === 0 && requestSocket !== this.conn) {
+            throw new RecoverableError('Connection changed during battery status read');
+          }
+          this.cache.put(dg);
+          this.cache.cleanup();
           if (status !== 0) this.#handover = 'unknown';
           return status;
         }
 
-        if (dataTypeHandler) {
-          return this._processDataHandler(dg, dataTypeHandler, enumMapping);
-        }
-        return dg;
+        // Decode before caching so a malformed response never poisons the cache.
+        const value = dataTypeHandler
+          ? this._processDataHandler(dg, dataTypeHandler, enumMapping)
+          : dg;
+        this.cache.put(dg);
+        this.cache.cleanup();
+        return value;
       } else {
         throw new RecoverableError(
           `Mismatch between requested id '${numericId}' and response id '${dg ? JSON.stringify(dg) : 'undefined'}'`
